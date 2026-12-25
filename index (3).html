@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Form coach</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f1;--ink:#10231d;--card:#fff;--line:#0b7a57}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1b17;--ink:#e8f3ee;--card:#1a2b25;--line:#4bd6a5}}
+body{margin:0 auto;max-width:720px;padding:20px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:2.2rem;margin:0 0 4px}
+button,select,.file{font:inherit;padding:10px 16px;border:2px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+#stage{position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:240px}
+#stage.mirror{transform:scaleX(-1)}
+video,img{display:block;width:100%}
+[hidden]{display:none!important}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+#cue{font-size:1.7rem;font-weight:700;margin:12px 0}
+#review{white-space:pre-wrap;background:var(--card);border-radius:12px;padding:16px}
+#review:empty{display:none}
+</style>
+</head>
+<body>
+<h1>Form coach</h1>
+<p>Stand side-on, with your whole body in view.</p>
+<div class="row">
+  <select id="sport" aria-label="Activity"></select>
+  <button id="cam" disabled>Start camera</button>
+  <label class="file">Upload video or photo <input id="file" type="file" accept="video/*,image/*" disabled></label>
+  <button id="stop">Stop</button>
+</div>
+<div id="stage"><video id="video" muted playsinline></video><img id="photo" alt="Your uploaded photo" hidden><canvas id="canvas"></canvas></div>
+<div id="cue" aria-live="polite">Loading the tracker…</div>
+<p>Reps: <strong id="count">0</strong></p>
+<p>The AI review starts when a recording ends and sends your photo, or up to 6 frames of your video, to Google, which may use them to improve its products.</p>
+<button id="ask">Get AI review</button>
+<p id="review"></p>
+
+<script>
+// Show any crash on the page itself
+const show = m => { const el = document.getElementById("review"); if (el) el.textContent = "Page error: " + m; };
+addEventListener("error", e => show(e.message || "a file did not load"), true);
+addEventListener("unhandledrejection", e => show(e.reason?.message || e.reason));
+</script>
+<script type="module">
+import { FilesetResolver, PoseLandmarker, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import sports from "./sports.js";
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+let cycles = {}, jacks = 0, armsUp = false, smooth = null, bad = [], shots = [], last = 0, model, stream, reps = [], rep = null, running = false;
+
+const say = (text, speak) => {
+  $("cue").textContent = text;
+  if (speak && window.speechSynthesis) { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(text)); }
+};
+
+for (const n of ["Auto-detect", ...sports]) $("sport").add(new Option(n));
+$("sport").onchange = () => { reset(); say("Ready"); };
+
+// Your own trained model. Without model.json the site works as before.
+const mine = await fetch("./model.json").then(r => r.ok ? r.json() : null).catch(() => null);
+
+function features(pose) {
+  if (!pose) return null;
+  const p = pose.map(l => [l.x * canvas.width, l.y * canvas.height]);
+  const mid = (a, b) => [(p[a][0] + p[b][0]) / 2, (p[a][1] + p[b][1]) / 2];
+  const hip = mid(23, 24), sh = mid(11, 12), size = Math.hypot(sh[0] - hip[0], sh[1] - hip[1]) + 1e-6;
+  return p.flatMap(q => [(q[0] - hip[0]) / size, (q[1] - hip[1]) / size]);
+}
+function recognise(list) {
+  if (!mine || !list.length) return null;
+  if (mine.clip) {
+    if (list.length < 4) return null;
+    const cols = list[0].map((_, i) => list.map(f => f[i]));
+    const avg = c => c.reduce((a, b) => a + b) / c.length;
+    const sd = c => { const m = avg(c); return Math.sqrt(avg(c.map(v => (v - m) ** 2))); };
+    list = [[...cols.map(avg), ...cols.map(sd), ...cols.map(c => Math.min(...c)), ...cols.map(c => Math.max(...c))]];
+  }
+  const total = mine.labels.map(() => 0);
+  for (let x of list) {
+    mine.weights.forEach((w, l) => {
+      x = mine.biases[l].map((b, j) => x.reduce((s, v, i) => s + v * w[i][j], b));
+      if (l < mine.weights.length - 1) x = x.map(v => Math.max(0, v));
+    });
+    const top = Math.max(...x), e = x.map(v => Math.exp(v - top)), sum = e.reduce((a, b) => a + b);
+    e.forEach((v, i) => total[i] += v / sum / list.length);
+  }
+  const best = total.indexOf(Math.max(...total));
+  return total[best] > 0.7 ? mine.labels[best] : null;
+}
+
+function capture(pose, src = video) {
+  const now = performance.now();
+  if (src === video && now - last < 300) return;
+  last = now;
+  const c = document.createElement("canvas"), w = src.videoWidth || src.naturalWidth, ht = src.videoHeight || src.naturalHeight, k = Math.min(1, 768 / Math.max(w, ht));
+  c.width = w * k; c.height = ht * k;
+  c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+  const angle = (a, b, d) => {
+    if (!pose) return null;
+    const x = i => pose[i].x * canvas.width, y = i => pose[i].y * canvas.height;
+    let v = Math.abs(Math.atan2(y(a) - y(b), x(a) - x(b)) - Math.atan2(y(d) - y(b), x(d) - x(b))) * 180 / Math.PI;
+    return pose[b].visibility > 0.5 ? Math.round(v > 180 ? 360 - v : v) : null;
+  };
+  shots.push({ features: features(pose), image: c.toDataURL("image/jpeg", 0.7).split(",")[1], leftElbow: angle(11,13,15), rightElbow: angle(12,14,16), leftKnee: angle(23,25,27), rightKnee: angle(24,26,28) });
+  if (shots.length > 120) shots = shots.filter((_, i) => i % 2 === 0);
+}
+
+try {
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  model = await PoseLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task" },
+    runningMode: "VIDEO", numPoses: 1
+  });
+  $("cam").disabled = $("file").disabled = false;
+  say("Ready");
+} catch (e) { say("The tracker did not load. Check your connection and refresh."); }
+
+function stop() {
+  running = false;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.pause();
+}
+function reset() {
+  stop(); reps = []; rep = null; shots = []; last = 0; smooth = null; jacks = 0; armsUp = false; cycles = {};
+  $("photo").hidden = true; video.hidden = false; ctx.clearRect(0, 0, canvas.width, canvas.height);
+  $("count").textContent = 0; $("review").textContent = "";
+}
+async function start() {
+  await video.play();
+  running = true;
+  say("Stand tall to begin");
+  requestAnimationFrame(loop);
+}
+$("cam").onclick = async () => {
+  reset();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.removeAttribute("src"); video.srcObject = stream;
+    $("stage").classList.add("mirror");
+    await start();
+  } catch (e) { say("Camera unavailable. Allow camera access and try again."); }
+};
+$("file").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  reset();
+  if (f.type.startsWith("image/")) { e.target.value = ""; return photo(f); }
+  video.srcObject = null; video.src = URL.createObjectURL(f);
+  $("stage").classList.remove("mirror");
+  try { await start(); } catch (err) { say("That video would not play. Try an MP4."); }
+  e.target.value = "";
+};
+async function photo(f) {
+  const img = $("photo");
+  video.removeAttribute("src"); video.srcObject = null;
+  $("stage").classList.remove("mirror");
+  try { img.src = URL.createObjectURL(f); await img.decode(); }
+  catch (err) { say("That photo would not open. Try a JPG or PNG."); return; }
+  video.hidden = true; img.hidden = false;
+  canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+  const pose = model.detectForVideo(img, performance.now()).landmarks[0];
+  if (pose) new DrawingUtils(ctx).drawConnectors(pose, PoseLandmarker.POSE_CONNECTIONS, { color: "#4bd6a5", lineWidth: Math.max(3, canvas.width / 200) });
+  capture(pose, img);
+  say("Photo ready");
+  $("ask").click();
+}
+$("stop").onclick = () => { const was = running; stop(); say("Stopped"); if (was && shots.length) $("ask").click(); };
+video.onended = () => { running = false; say("Done"); if (shots.length) $("ask").click(); };
+
+function loop() {
+  if (!running) return;
+  if (video.videoWidth) {
+    if (canvas.width !== video.videoWidth) { canvas.width = video.videoWidth; canvas.height = video.videoHeight; }
+    let pose = model.detectForVideo(video, performance.now()).landmarks[0];
+    // Blend with the previous frame to stop the skeleton shaking
+    if (pose && smooth) pose = pose.map((p, i) => ({ x: smooth[i].x + 0.6 * (p.x - smooth[i].x), y: smooth[i].y + 0.6 * (p.y - smooth[i].y), z: p.z, visibility: p.visibility }));
+    smooth = pose || null;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (pose) {
+      capture(pose);
+      bad = [];
+      const sport = $("sport").value;
+      if (sport === "Squat") measure(pose);
+      else if (sport.startsWith("Dry skating")) skate(pose);
+      else if (sport === "Jumping jack") jack(pose);
+      else countReps(pose, sport);
+      const draw = new DrawingUtils(ctx), lines = PoseLandmarker.POSE_CONNECTIONS;
+      const red = c => bad.includes(c.start) && bad.includes(c.end);
+      draw.drawConnectors(pose, lines.filter(c => !red(c)), { color: "#4bd6a5", lineWidth: 4 });
+      draw.drawConnectors(pose, lines.filter(red), { color: "#ff3b30", lineWidth: 8 });
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+const LEGS = [23, 24, 25, 26, 27, 28], TRUNK = [11, 12, 23, 24];
+
+function skate(p) {
+  const P = i => ({ x: p[i].x * canvas.width, y: p[i].y * canvas.height });
+  if ([23, 24, 25, 26, 27, 28].some(i => p[i].visibility < 0.5)) { $("cue").textContent = "Step back so I can see both legs"; return; }
+  const bend = (h, k, a) => { const v = Math.abs(Math.atan2(P(h).y - P(k).y, P(h).x - P(k).x) - Math.atan2(P(a).y - P(k).y, P(a).x - P(k).x)) * 180 / Math.PI; return v > 180 ? 360 - v : v; };
+  const lean = Math.atan2(Math.abs(P(11).x - P(23).x), P(23).y - P(11).y) * 180 / Math.PI;
+  // In a push one leg straightens, so judge the more bent knee
+  if (Math.min(bend(23, 25, 27), bend(24, 26, 28)) > 140) { bad = LEGS; $("cue").textContent = "Bend your knees more"; }
+  else if (lean > 60) { bad = TRUNK; $("cue").textContent = "Lift your chest a little"; }
+  else $("cue").textContent = "Good skating position";
+}
+
+function jack(p) {
+  if ([11, 12].some(i => p[i].visibility < 0.3)) { $("cue").textContent = "Step back so I can see your whole body"; return; }
+  if (!armsUp && p[15].y < p[0].y && p[16].y < p[0].y) armsUp = true;
+  else if (armsUp && p[15].y > p[11].y && p[16].y > p[12].y) { armsUp = false; $("count").textContent = ++jacks; }
+  $("cue").textContent = armsUp ? "Arms down" : "Arms up over your head";
+}
+
+// Counts one rep each time a joint bends and then straightens again
+const JOINTS = { elbow: [[11, 13, 15], [12, 14, 16]], knee: [[23, 25, 27], [24, 26, 28]], hip: [[11, 23, 25], [12, 24, 26]] };
+const MAIN = { "Push-up": "elbow", "Pull-up": "elbow", "Bicep curl": "elbow", "Bench press": "elbow", "Overhead press": "elbow", "Lat pulldown": "elbow",
+  "Lunge": "knee", "Leg press": "knee", "Box jump": "knee", "Deadlift": "hip", "Hip thrust": "hip", "Kettlebell swing": "hip", "Burpee": "hip" };
+
+function countReps(p, sport) {
+  const now = video.currentTime;
+  for (const [name, sides] of Object.entries(JOINTS)) {
+    const seen = s => Math.min(...s.map(i => p[i].visibility));
+    const side = seen(sides[0]) > seen(sides[1]) ? sides[0] : sides[1];
+    if (seen(side) < 0.5) continue;
+    const [a, b, c] = side.map(i => ({ x: p[i].x * canvas.width, y: p[i].y * canvas.height }));
+    let v = Math.abs(Math.atan2(a.y - b.y, a.x - b.x) - Math.atan2(c.y - b.y, c.x - b.x)) * 180 / Math.PI;
+    if (v > 180) v = 360 - v;
+    const s = cycles[name] ||= { high: v, low: v, bent: false, n: 0, at: -1 };
+    if (!s.bent) {
+      s.high = Math.max(s.high, v);
+      if (v < s.high - 40) { s.bent = true; s.low = v; }
+    } else {
+      s.low = Math.min(s.low, v);
+      if (v > s.low + 30) { if (now - s.at > 0.5) { s.n++; s.at = now; } s.bent = false; s.high = v; }
+    }
+  }
+  const n = MAIN[sport] ? cycles[MAIN[sport]]?.n || 0 : Math.max(0, ...Object.values(cycles).map(s => s.n));
+  $("count").textContent = n;
+  $("cue").textContent = MAIN[sport] ? "Counting reps" : "Counting movements (estimate)";
+}
+
+function measure(p) {
+  // Use whichever side the camera sees best: shoulder, hip, knee, ankle
+  const score = ids => ids.reduce((s, i) => s + p[i].visibility, 0);
+  const L = [11, 23, 25, 27], R = [12, 24, 26, 28];
+  const side = score(L) > score(R) ? L : R;
+  if (score(side) < 2) { $("cue").textContent = "Step back so I can see your whole side"; return; }
+  const [s, h, k, a] = side.map(i => ({ x: p[i].x * canvas.width, y: p[i].y * canvas.height }));
+  let knee = Math.abs(Math.atan2(h.y - k.y, h.x - k.x) - Math.atan2(a.y - k.y, a.x - k.x)) * 180 / Math.PI;
+  if (knee > 180) knee = 360 - knee;
+  const lean = Math.atan2(Math.abs(s.x - h.x), h.y - s.y) * 180 / Math.PI;
+
+  if (!rep) {
+    if (knee > 150) { rep = { standing: true }; return; }
+    return;
+  }
+  if (rep.standing) {
+    if (knee < 125) rep = { knee, lean, start: performance.now() / 1000, t0: video.currentTime, live: !!stream };
+    return;
+  }
+  if (knee < rep.knee) rep.knee = knee;
+  if (lean > rep.lean) rep.lean = lean;
+  if (knee <= 100) $("cue").textContent = "Good depth, drive up";
+  else { $("cue").textContent = lean > 50 ? "Chest up" : "Go lower"; bad = lean > 50 ? TRUNK : LEGS; }
+  if (knee <= 100 && lean > 50) bad = TRUNK;
+  if (knee > 150) {
+    const seconds = rep.live ? performance.now() / 1000 - rep.start : video.currentTime - rep.t0;
+    reps.push({ knee: Math.round(rep.knee), lean: Math.round(rep.lean), seconds: +seconds.toFixed(1) });
+    $("count").textContent = reps.length;
+    say(rep.knee > 100 ? "Go a bit lower next time" : rep.lean > 50 ? "Keep your chest up" : "Good rep", true);
+    rep = { standing: true };
+  }
+}
+
+$("ask").onclick = async () => {
+  if (!shots.length) { $("review").textContent = "Record a video or upload a photo first."; return; }
+  const n = Math.min(6, shots.length);
+  const frames = Array.from({ length: n }, (_, i) => shots[Math.floor(i * shots.length / n)]);
+  $("ask").disabled = true; $("review").textContent = `Reviewing ${n} frames…`;
+  const sport = $("sport").value;
+  const hint = sport === "Auto-detect" ? recognise(shots.map(s => s.features).filter(Boolean)) : null;
+  try {
+    const r = await fetch("/api/review", { method: "POST", signal: AbortSignal.timeout(50000), headers: { "content-type": "application/json" }, body: JSON.stringify({ sport, hint, frames: frames.map(({ features, ...f }) => f), reps: reps.slice(-20) }) });
+    const data = await r.json().catch(() => ({ error: `Server error ${r.status}. Check the Logs page in Vercel.` }));
+    $("review").textContent = data.text || data.error || `Server error ${r.status}`;
+  } catch (e) { $("review").textContent = e.name === "TimeoutError" ? "The review took too long. Press Get AI review to try again." : "The review is unavailable. Try again."; }
+  $("ask").disabled = false;
+};
+</script>
+</body>
+</html>
