@@ -12,21 +12,26 @@ export default async function handler(req, res) {
     { text: `Frame ${i + 1}, joint angles: ${JSON.stringify(num(f))}` },
     { inline_data: { mime_type: "image/jpeg", data: f.image } }
   ]);
-  content.push({ text: `${sport === "Auto-detect" && sports.includes(hint) ? "A small classifier guessed " + hint + ". It knows few activities and is often wrong, so trust the frames over it. " : ""}${sport === "Auto-detect" ? "You are an experienced sports and fitness coach. Name every activity you see, in order, with its frame numbers and how sure you are, since the user may switch partway. Coach each one separately, and this may take up to 300 words. If you cannot tell, ask the user to pick it from the list and give no corrections." : "You are an experienced " + sport + " coach. If the images do not show this activity, say so."} ${frames.length === 1 ? "This is a single photo, so judge only the position shown." : "The frames are in time order from one recording."} ${reps.length ? "Rep data: " + JSON.stringify(reps.map(num)) : ""}\nIn plain text under 200 words: what is done well, the two biggest problems (name the frame numbers), and a drill for each. Say what you cannot judge from still frames. Tell them to stop if anything hurts.` });
-  try {
-    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
-      body: JSON.stringify({ contents: [{ role: "user", parts: content }] })
-    });
-    const data = await r.json();
-    if (r.status === 429) return res.status(429).json({ error: "The free limit is used up for now. Try again later." });
-    if (!r.ok) throw new Error(data.error?.message);
-    const text = (data.candidates?.[0]?.content?.parts || []).filter(p => p.text && !p.thought).map(p => p.text).join("");
-    if (!text) throw new Error("Empty reply");
-    res.status(200).json({ text });
-  } catch (e) {
-    console.error(e);
-    res.status(502).json({ error: "The review failed. Try again." });
+  content.push({ text: `${sport === "Auto-detect" && sports.includes(hint) ? "A small classifier guessed " + hint + ". It knows few activities and is often wrong, so trust the frames over it. " : ""}${sport === "Auto-detect" ? "You are an experienced sports and fitness coach. Name every activity you see, in order, with its frame numbers and how sure you are, since the user may switch partway. Coach each one separately, and keeping each to a few lines. If you cannot tell, ask the user to pick it from the list and give no corrections." : "You are an experienced " + sport + " coach. If the images do not show this activity, say so."} ${frames.length === 1 ? "This is a single photo, so judge only the position shown." : "The frames are in time order from one recording."} ${reps.length ? "Rep data: " + JSON.stringify(reps.map(num)) : ""}\nReply in under 90 words of simple plain text with no markdown or asterisks: one line on what is good, the two biggest fixes as one short line each with frame number, and one drill. Add that they should stop if anything hurts.` });
+  // Try a second model if the first is slow or busy
+  let problem = "no answer";
+  for (const model of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
+        body: JSON.stringify({ contents: [{ role: "user", parts: content }] }),
+        signal: AbortSignal.timeout(20000)
+      });
+      const data = await r.json();
+      const text = (data.candidates?.[0]?.content?.parts || []).filter(p => p.text && !p.thought).map(p => p.text).join("");
+      if (r.ok && text) return res.status(200).json({ text: text.replace(/\*\*|^#+\s*/gm, "") });
+      problem = r.status === 429 ? "free limit reached, wait and try again" : "Google error " + r.status;
+      console.error(model, r.status, data.error?.message);
+    } catch (e) {
+      problem = e.name === "TimeoutError" ? "Google took too long" : "connection problem";
+      console.error(model, e);
+    }
   }
+  res.status(502).json({ error: `The review failed: ${problem}.` });
 }
